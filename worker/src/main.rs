@@ -36,6 +36,14 @@ struct WorldKey {
     turn: f64,
 }
 
+impl WorldKey {
+    fn same_hdri(&self, other: &Self) -> bool {
+        // Image keys identify shared-memory pixels across requests. MuTracer
+        // bakes intensity into the map, but applies rotation in the ray uniform.
+        self.image.is_some() && self.image == other.image && self.strength == other.strength
+    }
+}
+
 struct Session {
     engine: Engine,
     render: Render,
@@ -86,7 +94,13 @@ fn draw(idle: &Mutex<Vec<Session>>, request: &Request, outputs: &mut Outputs) ->
     };
     let cached = {
         let mut pool = idle.lock().unwrap();
-        let index = pool.iter().position(|s| s.key.as_ref() == Some(&key));
+        let index = pool
+            .iter()
+            .position(|s| s.key.as_ref() == Some(&key))
+            .or_else(|| {
+                pool.iter()
+                    .position(|s| s.key.as_ref().is_some_and(|old| old.same_hdri(&key)))
+            });
         match index {
             Some(i) => Some(pool.swap_remove(i)),
             None => pool.pop(),
@@ -131,8 +145,14 @@ impl Session {
         let camera = space.camera(&scene.camera, width, height);
         let changed = self.key.as_ref() != Some(&key);
         if changed {
-            let native = space.build(scene, key.sky)?;
-            self.engine.set_scene_object(&native)?;
+            let reuse = self.key.as_ref().is_some_and(|old| old.same_hdri(&key))
+                && self.engine.scene_published();
+            let native = space.build(scene, key.sky, reuse)?;
+            if reuse {
+                self.engine.set_scene_reusing_environment(&native)?;
+            } else {
+                self.engine.set_scene_object(&native)?;
+            }
             self.key = Some(key);
         }
         let previous = self.render.settings()?;

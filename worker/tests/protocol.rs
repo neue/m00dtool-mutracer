@@ -333,6 +333,53 @@ fn preview_and_progress_can_be_filtered_independently() {
 }
 
 #[test]
+fn remeshing_reuses_the_panorama_and_refreshes_changed_lighting() {
+    let shots = [Shot::new((128, 96), 32), Shot::new((128, 96), 48)];
+    let mut worker = start();
+    let mut pixels = vec![[0.05_f32, 0.1, 0.15, 1.]; 64 * 32];
+    pixels[14 * 64 + 24] = [800., 150., 10., 1.];
+    let warm = Segment::holding(bytemuck::cast_slice(&pixels));
+    let cool = Segment::holding(bytemuck::cast_slice(&[[0.1_f32, 0.3, 0.9, 1.]; 64 * 32]));
+    // Compare every cached result with an independent first upload. A strong
+    // local light in the map exercises the sampling CDF as well as the sky.
+    for (i, (map, strength, turn)) in [
+        (Some((&warm, "warm")), 1.0, 0.0),
+        (Some((&warm, "warm")), 1.0, 0.0),
+        (Some((&warm, "warm")), 1.0, 90.0),
+        (Some((&cool, "cool")), 1.0, 90.0),
+        (Some((&cool, "cool")), 0.25, 90.0),
+        (Some((&cool, "cool")), 0.25, 0.0),
+        (None, 0.25, 0.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = i as u64 + 1;
+        let shot = &shots[i % 2];
+        let mut request = shot.request(id, 8, false);
+        request["scene"]["geometry"]["key"] = json!(format!("mesh-{}", i % 2));
+        let env = &mut request["scene"]["environment"];
+        env["strength"] = json!(strength);
+        env["turn"] = json!(turn);
+        if let Some((map, key)) = map {
+            env["image"] = json!({"shm":map.name,"key":key,"width":64,"height":32});
+        }
+        worker.send(&request);
+        let reply = worker.reply(id);
+        assert_eq!(reply["ok"], true, "{reply}");
+        let reused = shot.output.floats();
+        let mut fresh = start();
+        fresh.send(&request);
+        let reply = fresh.reply(id);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(
+            reused == shot.output.floats(),
+            "lighting differed on move {id}"
+        );
+    }
+}
+
+#[test]
 fn panorama_follows_the_modeller_turn() {
     let mut worker = start();
     let shot = Shot::new((128, 96), 32);

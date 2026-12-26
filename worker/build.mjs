@@ -9,11 +9,21 @@ const revision = '60ac81be70d04c319d9f460bfe8f272a9d8caa83';
 const worker = fileURLToPath(new URL('.', import.meta.url));
 const target = join(worker, 'target');
 const source = join(target, 'mutracer');
+const hostPatch = join(worker, 'resident-environment.patch');
+const installedPatch = join(target, 'resident-environment.applied');
 const run = (program, args, options) =>
   execFileSync(program, args, { cwd: source, stdio: 'inherit', ...options });
 mkdirSync(source, { recursive: true });
 if (!existsSync(join(source, '.git'))) run('git', ['init', '-q']);
 const head = spawnSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd: source, encoding: 'utf8' });
+// Keep Rust sources patched between builds to preserve Cargo's cache. Undo
+// only our previous patch before updating the SDK or changing the patch.
+const hostChanged = !existsSync(installedPatch)
+  || !readFileSync(installedPatch).equals(readFileSync(hostPatch));
+if ((hostChanged || head.stdout.trim() !== revision) && existsSync(installedPatch)) {
+  const reverse = ['apply', '--reverse', installedPatch];
+  if (spawnSync('git', [...reverse, '--check'], { cwd: source }).status === 0) run('git', reverse);
+}
 if (head.stdout.trim() !== revision) {
   console.log('Fetching MuTracer', revision);
   run('git', ['fetch', '--depth=1', 'https://github.com/pissang/mutracer.git', revision]);
@@ -56,6 +66,8 @@ if (!existsSync(stamp) || !existsSync(archive)) {
   }
   writeFileSync(stamp, revision);
 }
+applyOnce(hostPatch);
+if (hostChanged) writeFileSync(installedPatch, readFileSync(hostPatch));
 run('cargo', [process.argv[2] ?? 'build', '--release', '--locked', ...process.argv.slice(3)], {
   cwd: worker,
   env: { ...nativeToolchainEnv(), MUTRACER_AOT_ARCHIVE: archive, CARGO_TARGET_DIR: target },

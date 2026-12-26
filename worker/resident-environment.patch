@@ -1,0 +1,187 @@
+diff --git a/native/host/src/api/engine.rs b/native/host/src/api/engine.rs
+index 0e7fa15..fc3e57d 100644
+--- a/native/host/src/api/engine.rs
++++ b/native/host/src/api/engine.rs
+@@ -622,6 +622,23 @@ impl Engine {
+         let (descriptor, delta) = scene.descriptor_with_delta()?;
+         self.set_scene_delta(descriptor, Some(delta))
+     }
++    /// True once the current scene has finished preparing on this device.
++    pub fn scene_published(&self) -> bool {
++        let state = self.lock();
++        state.shared.published == Some(state.scene_revision) && !state.shared.is_pending()
++    }
++
++    /// The caller supplies the same illumination, with a one-pixel texture
++    /// in place of the previously published HDRI. Rotation may change.
++    pub fn set_scene_reusing_environment(&self, scene: &crate::scene_api::Scene) -> Result<()> {
++        if !self.scene_published() {
++            return Err(error(Status::InvalidState, "No published HDRI to reuse"));
++        }
++        let mut bytes = scene.descriptor()?;
++        Arc::make_mut(&mut bytes)[4 * crate::layout::header::QUALITY_FLAGS] |= crate::RESIDENT_ENV;
++        self.set_scene_shared(bytes)
++    }
++
+     /// Records an empty scene, committed by the next update. Cancels old work,
+     /// drops all render images and scene resources; renders can be reused.
+     /// Update may wait for scene preparation and submitted GPU work to retire.
+diff --git a/native/host/src/api/render.rs b/native/host/src/api/render.rs
+index fb7a17e..6357bc9 100644
+--- a/native/host/src/api/render.rs
++++ b/native/host/src/api/render.rs
+@@ -619,7 +619,7 @@ pub(super) struct SharedScene {
+     pub(super) graph_failures: Vec<super::MaterialGraphDiagnostic>,
+     context: Option<u64>,
+     /// Scene revision of the published scene.
+-    published: Option<u64>,
++    pub(super) published: Option<u64>,
+     /// Full preparations published so far.
+     generation: u64,
+     pending: Option<Pending>,
+diff --git a/native/host/src/context.rs b/native/host/src/context.rs
+index f7fd8da..9a6acfc 100644
+--- a/native/host/src/context.rs
++++ b/native/host/src/context.rs
+@@ -844,6 +844,9 @@ fn commit_inner(
+             "Null or oversized scene/settings input",
+         ));
+     }
++    let resident = |data: &[u8]| data.get(4 * layout::header::QUALITY_FLAGS)
++        .is_some_and(|flags| flags & RESIDENT_ENV != 0);
++    let reuse_environment = resident(bytes);
+     let mut snapshot = None;
+     let cancel = Arc::new(PendingCommit::new());
+     let _completion = Completion(cancel.clone());
+@@ -871,7 +874,10 @@ fn commit_inner(
+         }
+         blocked = preparing;
+         scene_only = context.scene_only;
+-        if !preparing && path != CommitPath::FullOnly {
++        // Never diff a one-pixel reference as if it were the real map.
++        if !preparing && path != CommitPath::FullOnly && !reuse_environment
++            && !context.descriptor.as_ref().is_some_and(|old| resident(old))
++        {
+             candidate = incremental_candidate(context, bytes, &settings);
+             if path == CommitPath::IncrementalOnly {
+                 deferred = candidate.as_ref().is_some_and(|(_, previous)| {
+@@ -1030,7 +1036,17 @@ fn commit_inner(
+                 "Scene commit is already preparing",
+             ));
+         }
++        let mut environment = None;
++        if reuse_environment {
++            let scene = context.scene.as_ref().ok_or("Missing published scene")?;
++            let mut maps = HashMap::new();
++            for id in ENV_TEXTURES {
++                maps.insert(id, scene.textures.get(&id).ok_or("Missing HDRI texture")?.clone());
++            }
++            environment = Some(maps);
++        }
+         snapshot = Some(CommitSnapshot {
++            environment,
+             gpu: context.gpu.clone(),
+             backend: context.backend,
+             spare_buffers: std::mem::take(&mut context.spare_buffers),
+@@ -1140,6 +1156,7 @@ fn commit_inner(
+                 snapshot.gpu.clone(),
+                 Some(&snapshot.spare_buffers),
+                 Some(&snapshot.spare_hardware),
++                snapshot.environment.as_ref(),
+                 !snapshot.scene_only,
+             );
+             let (mut candidate, mut target) = match candidate {
+@@ -1162,6 +1179,7 @@ fn commit_inner(
+                         snapshot.gpu.clone(),
+                         Some(&snapshot.spare_buffers),
+                         Some(&snapshot.spare_hardware),
++                        snapshot.environment.as_ref(),
+                         !snapshot.scene_only,
+                     )?
+                 }
+@@ -1387,6 +1405,7 @@ fn apply_incremental(
+     Ok(true)
+ }
+ struct CommitSnapshot {
++    environment: Option<HashMap<usize, wgpu::Texture>>,
+     scene_only: bool,
+     graph_fallback: Option<scene::PreparedState>,
+     gpu: GpuDevice,
+diff --git a/native/host/src/lib.rs b/native/host/src/lib.rs
+index d809eb5..4e48a9d 100644
+--- a/native/host/src/lib.rs
++++ b/native/host/src/lib.rs
+@@ -200,6 +200,15 @@ pub(crate) fn abi_test_lock() -> std::sync::MutexGuard<'static, ()> {
+         .unwrap_or_else(std::sync::PoisonError::into_inner)
+ }
+ 
++// Private scene flag shared with scene-core.ts. Retain only the map,
++// sampling distribution and background. The light table is scene-specific.
++const RESIDENT_ENV: u8 = 8;
++const ENV_TEXTURES: [usize; 3] = [
++    layout::resource::ENVIRONMENT,
++    layout::resource::ENVIRONMENT_CDF,
++    layout::resource::BACKGROUND,
++];
++
+ /// Textures a retained lighting update may recreate at a new shape.
+ const RESIZABLE_TEXTURES: [usize; 4] = [
+     layout::resource::ENVIRONMENT,
+@@ -861,7 +870,7 @@ impl GpuScene {
+         assets: &Assets,
+         gpu: GpuDevice,
+     ) -> Result<(Self, Target)> {
+-        let (scene, target) = Self::new_reusing(scene, options, assets, gpu, None, None, true)?;
++        let (scene, target) = Self::new_reusing(scene, options, assets, gpu, None, None, None, true)?;
+         Ok((scene, target.unwrap()))
+     }
+     fn new_reusing(
+@@ -871,6 +880,7 @@ impl GpuScene {
+         gpu: GpuDevice,
+         reusable: Option<&HashMap<usize, wgpu::Buffer>>,
+         reusable_hw: Option<&HashMap<hardware::HardwareBufferId, wgpu::Buffer>>,
++        environment: Option<&HashMap<usize, wgpu::Texture>>,
+         own_target: bool,
+     ) -> Result<(Self, Option<Target>)> {
+         // Drain validation/OOM errors before making a candidate scene visible to a context.
+@@ -884,6 +894,7 @@ impl GpuScene {
+                     gpu.clone(),
+                     reusable,
+                     reusable_hw,
++                    environment,
+                     own_target,
+                 )
+             },
+@@ -904,6 +915,7 @@ impl GpuScene {
+         gpu: GpuDevice,
+         reusable: Option<&HashMap<usize, wgpu::Buffer>>,
+         reusable_hw: Option<&HashMap<hardware::HardwareBufferId, wgpu::Buffer>>,
++        environment: Option<&HashMap<usize, wgpu::Texture>>,
+         own_target: bool,
+     ) -> Result<(Self, Option<Target>)> {
+         let read = |name: &AssetId| -> Result<Cow<'_, [u8]>> {
+@@ -1020,6 +1032,11 @@ impl GpuScene {
+         let mut textures = HashMap::new();
+         let mut views = HashMap::new();
+         for texture in &scene.textures {
++            if let Some(resident) = environment.and_then(|maps| maps.get(&texture.id)) {
++                views.insert(texture.id, scene_texture_view(&scene, resident, texture.id));
++                textures.insert(texture.id, resident.clone());
++                continue;
++            }
+             let gpu_texture = device.create_texture(&wgpu::TextureDescriptor {
+                 label: Some("MuTracer texture"),
+                 size: wgpu::Extent3d {
+diff --git a/native/host/src/scene.rs b/native/host/src/scene.rs
+index a6603fb..4f06b7d 100644
+--- a/native/host/src/scene.rs
++++ b/native/host/src/scene.rs
+@@ -359,7 +359,7 @@ pub(super) fn validate_changed(bytes: &[u8], unchanged: &[u8]) -> Result<()> {
+     if w.u(h::BATCH_OFFSET) != 0 {
+         w.span(w.u(h::BATCH_OFFSET), w.u(h::MESH_COUNT) * b::WORDS)?;
+     }
+-    if w.u(h::QUALITY_FLAGS) & !7 != 0
++    if w.u(h::QUALITY_FLAGS) & !(7 | crate::RESIDENT_ENV as usize) != 0
+         || w.u(h::QUALITY_FLAGS) & 4 != 0 && w.u(h::BACKGROUND_TEXTURE) != 0
+     {
+         return Err("Unknown/incompatible scene quality flags".into());

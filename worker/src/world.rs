@@ -138,7 +138,7 @@ impl Space {
         }
     }
 
-    pub fn build(self, source: &host::Scene, sky: [f32; 3]) -> Result<Scene> {
+    pub fn build(self, source: &host::Scene, sky: [f32; 3], reuse_hdri: bool) -> Result<Scene> {
         let mut scene = Scene::new();
         let g = &source.geometry;
         ensure!(
@@ -205,13 +205,21 @@ impl Space {
         for light in &source.lights {
             scene.add_light(self.light(light))?;
         }
-        environment(&mut scene, &source.environment, sky)?;
+        environment(&mut scene, &source.environment, sky, reuse_hdri)?;
         Ok(scene)
     }
 }
 
-fn environment(scene: &mut Scene, env: &host::Environment, sky: [f32; 3]) -> Result<()> {
+fn environment(
+    scene: &mut Scene,
+    env: &host::Environment,
+    sky: [f32; 3],
+    reuse_hdri: bool,
+) -> Result<()> {
     let (width, height, mut pixels) = match &env.image {
+        // Keep the same texture roles in the descriptor. The native host
+        // binds the previously published textures in place of this pixel.
+        Some(_) if reuse_hdri => (1, 1, vec![0., 0., 0., 1.]),
         Some(image) => (image.width, image.height, image.pixels.to_vec()),
         None => (16, 8, [sky[0], sky[1], sky[2], 1.].repeat(16 * 8)),
     };
