@@ -36,16 +36,21 @@ m00d render tests/render-mutracer.json --packs-dir .. -n MuTracer -o example.png
 | Samples | 1–16,384 per pixel, default 64. Progress and partial frames appear during sampling. |
 | Bounces | 1–20 scattering events, default 8. Glass and deep reflections can benefit from more. |
 | Mesh | Draft, Medium, Fine or Ultra controls m00d’s SDF meshing. |
-| Denoise (OIDN) | On by default. Filters the final HDR frame with albedo and normal guides before exposure and tone mapping. |
+| Denoise (OIDN) | Master switch, on by default. Filters the final HDR frame with albedo and normal guides before exposure and tone mapping. |
+| Denoise Preview | Off by default. Filters the first live picture during camera or object motion. This adds latency to each move. |
+| Denoise Progress | Off by default. Filters each full-size intermediate picture shown while samples accumulate. Sampling pauses during filtering. |
 | Sky Color | Lights the scene and fills the background when the modeller has no HDRI. Environment strength applies to both. |
 | Tone Map and Exposure | None, Neutral, AgX or ACES and ±8 stops. Choose None for unbounded linear HDR. |
 
 ## Rendering details
 
-- The worker handles two requests concurrently. Each session keeps a prepared scene for camera edits and reuses the accumulation for exposure or tone changes. Large live views start with a single sample at up to 512 pixels on the long side. The final frame always uses the requested dimensions.
+Leave **Denoise (OIDN)** on and enable both additional switches to filter every displayed frame. For faster dragging with cleaner updates after release, enable only **Denoise Progress** alongside the master switch. A filtered frame carries the **· OIDN** suffix.
+
+- The worker handles two requests concurrently. Each session keeps a prepared scene for camera edits and reuses the accumulation for exposure or tone changes.
+- When the camera or scene changes, large live views start with one sample at up to 320 pixels on the long side. After showing it, the worker gives m00d 20 ms to cancel a stale view, or 150 ms to replace a temporary draft mesh. It then resizes the same render target to the requested dimensions. Downstream renders start at full size immediately.
 - The worker reflects Z, reverses face winding and splits corners for independent normals and material indices. It supports perspective and parallel cameras, OpenPBR materials, emission, a finite matte floor, sphere and rectangular lights, and a distant disk for soft suns. Glass tint uses a reference depth of 100 m00d units. Subsurface scattering uses the same radius on all three channels.
 - An equirectangular HDRI supplies lighting, reflections and background with the modeller’s rotation. The input panorama is capped at 2,048 pixels on the long side. Images are opaque and use m00d’s linear RGBA shared-memory format.
-- OIDN uses 512-pixel tiles to limit scratch memory. The worker checks MuTracer’s denoising report before labelling the final frame as filtered. If memory is tight, reduce the image dimensions or mesh detail.
+- OIDN uses 512-pixel tiles to limit scratch memory. Each session keeps its full-size filter across moves. Filtered previews use a separate small filter so switching resolutions during a drag keeps both filters warm. First use and output size changes still require setup. The worker checks MuTracer’s denoising report before labelling any frame as filtered.
 - MuTracer’s native SDK is experimental. The pinned revision passes its native compiler checks. Newer browser-oriented changes on upstream main broke those checks during development.
 
 ## Development
@@ -55,6 +60,16 @@ node worker/build.mjs
 node worker/build.mjs test
 ```
 
-The build helper prepares the MuTracer path dependency and sets the native archive path for Cargo. The Unix integration tests launch the worker and use real shared-memory segments and a GPU. They cover progressive handoff, OIDN, exposure, lighting, camera changes, cancellation, simultaneous requests and HDRI rotation. After a manual rebuild, use m00d’s pack build command to refresh trust.
+The build helper prepares the MuTracer path dependency and sets the native archive path for Cargo. After a manual rebuild, use m00d’s pack build command to refresh trust.
+
+Moving an SDF object can change the number of triangles in the whole mesh. During native compilation, [material-offset.patch](worker/material-offset.patch) places the starting offset of the triangle material table in the ray tracing uniform. This lets MuTracer reuse the compiled shader across vertex counts. The build cache includes the patch content so changing it rebuilds the native core. The worker still prepares the new mesh, and changes to shader features can require a new pipeline.
+
+The GPU test in [remesh.rs](worker/tests/remesh.rs) changes the vertex count and checks the compilation counter and visible material colours. The Unix integration tests launch the worker and use real shared-memory segments and a GPU. They cover progressive handoff, OIDN, exposure, lighting, camera changes, cancellation, simultaneous requests and HDRI rotation.
+
+To time camera and mesh updates with and without preview denoising on a warm worker, run the following on Unix. It measures from request to first preview, excluding the time m00d spends generating each mesh and displaying the returned image.
+
+```sh
+node worker/build.mjs test --test protocol viewport_latency -- --ignored --nocapture
+```
 
 The worker SDK, test driver, tone curves, icon and example scene are adapted from m00d’s Solstrale example pack. MuTracer is by Yi Shen under the [MIT license](https://github.com/pissang/mutracer/blob/60ac81be70d04c319d9f460bfe8f272a9d8caa83/LICENSE). See its [native notices](https://github.com/pissang/mutracer/blob/60ac81be70d04c319d9f460bfe8f272a9d8caa83/native/THIRD_PARTY_NOTICES.md) for TinyBVH, oidn-webgpu and the Apache-2.0 OIDN weights.

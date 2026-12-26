@@ -1,6 +1,7 @@
 // Build MuTracer's native render core once, then link the worker with Cargo.
 import { execFileSync, execSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -21,7 +22,18 @@ if (head.stdout.trim() !== revision) {
 
 const sdk = name => import(pathToFileURL(join(source, 'native/scripts', name)));
 const { archiveName, nativeToolchainEnv } = await sdk('platform.mjs');
-const output = join(target, revision, process.platform + '-' + process.arch);
+// Give each patch its own archive path so Cargo also relinks existing builds.
+const patches = ['material-offset.patch', 'environment-power.patch'].map(name => join(worker, name));
+const hash = createHash('sha256');
+for (const patch of patches) hash.update(readFileSync(patch));
+const patchId = hash.digest('hex').slice(0, 16);
+function applyOnce(patch) {
+  const reverse = ['apply', '--reverse', '--check', patch];
+  if (spawnSync('git', reverse, { cwd: source }).status !== 0) {
+    run('git', ['apply', patch]);
+  }
+}
+const output = join(target, revision, process.platform + '-' + process.arch, patchId);
 const archive = join(output, archiveName('render-core'));
 const stamp = join(output, 'ready');
 if (!existsSync(stamp) || !existsSync(archive)) {
@@ -30,8 +42,18 @@ if (!existsSync(stamp) || !existsSync(archive)) {
   execSync(ci + ' --prefix native/toolchain', { cwd: source, stdio: 'inherit' });
   execSync(ci, { cwd: source, stdio: 'inherit' });
   console.log('Checking and compiling MuTracer’s native render core…');
-  const { prepareViewerCore } = await sdk('viewer-core-build.mjs');
-  await prepareViewerCore(output, target);
+  // Apply only during AOT compilation. A previous interrupted build may
+  // already have applied the patch to this private checkout.
+  try {
+    for (const patch of patches) applyOnce(patch);
+    const { prepareViewerCore } = await sdk('viewer-core-build.mjs');
+    await prepareViewerCore(output, target);
+  } finally {
+    for (const patch of patches.toReversed()) {
+      const reverse = ['apply', '--reverse', patch];
+      if (spawnSync('git', [...reverse, '--check'], { cwd: source }).status === 0) run('git', reverse);
+    }
+  }
   writeFileSync(stamp, revision);
 }
 run('cargo', [process.argv[2] ?? 'build', '--release', '--locked', ...process.argv.slice(3)], {

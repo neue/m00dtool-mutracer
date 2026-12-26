@@ -240,6 +240,99 @@ fn cancel_then_change_to_a_parallel_camera() {
 }
 
 #[test]
+fn settling_after_a_preview_matches_a_direct_oidn_render() {
+    // Odd dimensions exercise both clipped edges of the enlarged preview.
+    let shot = Shot::new((643, 359), 48);
+    let mut request = shot.request(1, 4, true);
+    request["params"]["denoise"] = json!(true);
+    let mut live = start();
+    live.send(&request);
+    loop {
+        let line = live.next();
+        assert!(line.get("ok").is_none(), "{line}");
+        if line["partial"] == true {
+            assert_eq!(line["status"], "Viewport preview");
+            let pixels = shot.output.floats();
+            assert!(pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 1.));
+            let rows = pixels.as_chunks::<{ 643 * 4 }>().0;
+            assert!(
+                rows.chunks(3)
+                    .all(|block| block.iter().all(|row| row == &block[0]))
+            );
+            live.send(&json!({"taken":1}));
+            break;
+        }
+    }
+    assert_eq!(live.reply(1)["status"], "4 / 4 samples · OIDN");
+    let settled = shot.output.floats();
+    live.close();
+
+    let mut direct = start();
+    request["live"] = json!(false);
+    direct.send(&request);
+    assert_eq!(direct.reply(1)["status"], "4 / 4 samples · OIDN");
+    assert!(
+        settled == shot.output.floats(),
+        "preview affected final pixels"
+    );
+}
+
+#[test]
+fn preview_and_progress_can_be_filtered_independently() {
+    let mut worker = start();
+    let shot = Shot::new((384, 256), 48);
+    let mut reference = None;
+    for (i, (master, preview, progress)) in [
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+        (true, false, true),
+        (false, true, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = i as u64 + 1;
+        let mut request = shot.request(id, 16, true);
+        // Force a fresh preview of identical geometry for pixel comparisons.
+        request["scene"]["geometry"]["key"] = json!(id.to_string());
+        request["params"]["denoise"] = json!(master);
+        request["params"]["denoisePreview"] = json!(preview);
+        request["params"]["denoiseProgress"] = json!(progress);
+        worker.send(&request);
+        let mut saw_preview = false;
+        let mut saw_progress = false;
+        loop {
+            let line = worker.next();
+            let status = line["status"].as_str().unwrap_or_default();
+            let filtered = status.ends_with(" · OIDN");
+            if line["partial"] == true {
+                if status.starts_with("Viewport preview") {
+                    assert_eq!(filtered, master && preview, "{line}");
+                    saw_preview = true;
+                } else {
+                    assert_eq!(filtered, master && progress, "{line}");
+                    saw_progress = true;
+                }
+                worker.send(&json!({"taken":id}));
+            } else if line.get("ok").is_some() {
+                assert_eq!(line["ok"], true, "{line}");
+                assert_eq!(filtered, master, "{line}");
+                assert!(saw_preview && saw_progress);
+                break;
+            }
+        }
+        let pixels = shot.output.floats();
+        let expected = reference.get_or_insert_with(|| pixels.clone());
+        assert_eq!(
+            *expected == pixels,
+            master,
+            "unexpected final pixels for {id}"
+        );
+    }
+}
+
+#[test]
 fn panorama_follows_the_modeller_turn() {
     let mut worker = start();
     let shot = Shot::new((128, 96), 32);
@@ -314,4 +407,52 @@ fn independent_viewport_finishes_while_a_node_awaits_acknowledgment() {
     worker.send(&json!({"cancel":1}));
     worker.send(&json!({"taken":1}));
     assert_eq!(worker.reply(1)["cancelled"], true);
+}
+
+/// Worker-only latency from request to the first picture of each move.
+/// Keep the display size fixed and alternate meshes to change the vertex count.
+#[test]
+#[ignore = "interactive Metal/Vulkan timing"]
+fn viewport_latency() {
+    use std::time::{Duration, Instant};
+    let mut worker = start();
+    let mut id = 0;
+    for side in [768, 1024] {
+        let shots = [Shot::new((side, side), 108), Shot::new((side, side), 110)];
+        for (moving_mesh, filtered) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let mut times = Vec::new();
+            for i in 0..28 {
+                id += 1;
+                let index = if moving_mesh { i % 2 } else { 0 };
+                let mut req = shots[index].request(id, 64, true);
+                req["params"]["denoise"] = json!(true);
+                req["params"]["denoisePreview"] = json!(filtered);
+                req["scene"]["geometry"]["key"] = json!(index.to_string());
+                req["scene"]["geometry"]["draft"] = json!(moving_mesh);
+                req["scene"]["camera"] = camera(i as f64);
+                let t = Instant::now();
+                worker.send(&req);
+                loop {
+                    let line = worker.next();
+                    assert!(line.get("ok").is_none(), "{line}");
+                    if line["partial"] == true {
+                        break;
+                    }
+                }
+                if i >= 4 {
+                    times.push(t.elapsed());
+                }
+                worker.send(&json!({"taken":id}));
+                std::thread::sleep(Duration::from_millis(2));
+                worker.send(&json!({"cancel":id}));
+                assert_eq!(worker.reply(id)["cancelled"], true);
+            }
+            times.sort();
+            eprintln!(
+                "{side} mesh change {moving_mesh} filtered {filtered}: median {:?} p90 {:?}",
+                times[12], times[21]
+            );
+        }
+    }
 }

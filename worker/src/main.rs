@@ -7,8 +7,8 @@ use anyhow::{Context, Result, bail, ensure};
 use look::Look;
 use m00d_worker::{Light, Outputs, Request, Scene};
 use mutracer_native::api::{
-    DENOISE_OIDN_WEBGPU, DenoiserOptions, Engine, PixelKind, Render, RenderSettings, RenderSize,
-    RenderStatus,
+    Camera, DENOISE_OIDN_WEBGPU, DenoiserOptions, Engine, PixelKind, Render, RenderSettings,
+    RenderSize, RenderStatus,
 };
 use rayon::prelude::*;
 use std::sync::Mutex;
@@ -39,7 +39,8 @@ struct WorldKey {
 struct Session {
     engine: Engine,
     render: Render,
-    preview: Option<Render>,
+    filtered_preview: Option<Render>,
+    camera: Option<Camera>,
     key: Option<WorldKey>,
 }
 
@@ -99,7 +100,8 @@ fn draw(idle: &Mutex<Vec<Session>>, request: &Request, outputs: &mut Outputs) ->
             Session {
                 engine,
                 render,
-                preview: None,
+                filtered_preview: None,
+                camera: None,
                 key: None,
             }
         }
@@ -107,100 +109,182 @@ fn draw(idle: &Mutex<Vec<Session>>, request: &Request, outputs: &mut Outputs) ->
     // Discard on failure, including terminal device loss. Cancellation leaves
     // the engine usable, with no further batches submitted until requested.
     if !request.cancelled() {
-        session.prepare(&scene, key, settings, request.bool("denoise"))?;
-        session.follow(request, outputs, scene.geometry.draft)?;
+        session.run(request, outputs, &scene, key, settings)?;
     }
     idle.lock().unwrap().push(session);
     Ok(())
 }
 
 impl Session {
-    fn prepare(
+    fn run(
         &mut self,
+        request: &Request,
+        outputs: &mut Outputs,
         scene: &Scene,
         key: WorldKey,
         settings: RenderSettings,
-        denoise: bool,
     ) -> Result<()> {
         let space = Space::new(&scene.geometry);
         let RenderSize::Fixed { width, height } = settings.size else {
             unreachable!()
         };
-        if self.key.as_ref() != Some(&key) {
+        let camera = space.camera(&scene.camera, width, height);
+        let changed = self.key.as_ref() != Some(&key);
+        if changed {
             let native = space.build(scene, key.sky)?;
             self.engine.set_scene_object(&native)?;
             self.key = Some(key);
         }
-        self.engine
-            .set_camera(Some(space.camera(&scene.camera, width, height)))?;
-        if settings.max_samples < self.render.settings()?.max_samples {
-            self.render.restart()?;
-        }
-        self.render.set_settings(settings)?;
-        self.render.set_denoiser(denoise.then(|| DenoiserOptions {
+        let previous = self.render.settings()?;
+        let new_view = changed || self.camera != Some(camera) || previous.size != settings.size;
+        self.engine.set_camera(Some(camera))?;
+        self.camera = Some(camera);
+        let look = Look::new(request.str("toneMap"), request.f32("exposure").into());
+        // Detaching OIDN discards its full-size GPU filter. Keep it attached
+        // and collect raw previews before automatic filtering can start.
+        let oidn = request.bool("denoise").then(|| DenoiserOptions {
             backend: DENOISE_OIDN_WEBGPU,
             max_tile_size: 512,
             ..Default::default()
-        }))?;
+        });
+        self.render.set_denoiser(oidn.clone())?;
+        let filter_preview = oidn.is_some() && request.bool("denoisePreview");
+        if !filter_preview {
+            self.filtered_preview = None;
+        }
+        let scale = width.max(height).div_ceil(320);
+        if new_view && scale > 1 && request.live && outputs.can_show() {
+            let preview = RenderSettings {
+                size: RenderSize::Fixed {
+                    width: width.div_ceil(scale),
+                    height: height.div_ceil(scale),
+                },
+                // Collect one sample below the automatic denoising threshold.
+                max_samples: 2,
+                batch_samples: false,
+                ..settings.clone()
+            };
+            // MuTracer prepares every attached target on a scene change.
+            // Keep them small during motion. Only filtered previews need a
+            // separate handle, since each handle caches one OIDN image size.
+            self.render.set_settings(preview.clone())?;
+            let target = if filter_preview {
+                if let Some(render) = &self.filtered_preview {
+                    render.set_settings(preview)?;
+                    render
+                } else {
+                    let render = Render::new(&self.engine, preview)?;
+                    render.set_denoiser(oidn)?;
+                    self.filtered_preview.insert(render)
+                }
+            } else {
+                &self.render
+            };
+            self.engine.update()?;
+            Self::preview(target, request, outputs, &look, scale, filter_preview)?;
+            // m00d cancels a stale move once it has a picture. Avoid queuing
+            // full-size GPU work just before that cancellation. Draft meshes
+            // are replaced after 150 ms of inactivity in m00d's scene run.
+            let grace = if scene.geometry.draft { 150 } else { 20 };
+            let until = Instant::now() + Duration::from_millis(grace);
+            while Instant::now() < until {
+                if request.cancelled() {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        } else if previous.size == settings.size && settings.max_samples < previous.max_samples {
+            self.render.restart()?;
+        }
+        self.render.set_settings(settings)?;
         self.engine.update()?;
-        Ok(())
+        // Small viewports use their first full-size update as the preview.
+        let filter_first = filter_preview && request.live && scale == 1;
+        self.follow(request, outputs, scene.geometry.draft, &look, filter_first)
     }
 
-    // While orbiting, m00d can cancel as soon as it sees a picture. Trace one
-    // smaller sample on the same prepared scene before submitting a large frame.
-    fn preview(&mut self, request: &Request, outputs: &mut Outputs, look: &Look) -> Result<()> {
-        let output = &outputs.images[0];
-        let scale = output.width.max(output.height).div_ceil(512);
-        if scale == 1 || self.render.samples() > 0 || request.cancelled() {
-            return Ok(());
-        }
-        let settings = RenderSettings {
-            size: RenderSize::Fixed {
-                width: output.width.div_ceil(scale),
-                height: output.height.div_ceil(scale),
-            },
-            max_samples: 1,
-            ..self.render.settings()?
-        };
-        let preview = match &self.preview {
-            Some(p) => {
-                p.set_settings(settings)?;
-                p
-            }
-            None => self.preview.insert(Render::new(&self.engine, settings)?),
-        };
+    fn preview(
+        render: &Render,
+        request: &Request,
+        outputs: &mut Outputs,
+        look: &Look,
+        scale: u32,
+        filter: bool,
+    ) -> Result<()> {
         let mut reported = Instant::now();
+        let mut collecting = false;
         while !request.cancelled() {
-            match preview.refine()? {
-                RenderStatus::Finished => {
-                    write(preview, outputs, look, PixelKind::Hdr, scale)?;
-                    outputs.partial(0., "Viewport preview");
+            if !collecting {
+                match render.refine()? {
+                    RenderStatus::Converging | RenderStatus::Finished => collecting = true,
+                    RenderStatus::Error | RenderStatus::Idle => bail!("Viewport preview stopped"),
+                    _ => {}
+                }
+            }
+            // collect polls the pending batch without scheduling another.
+            // If the GPU was busy at submission, retry refine next time.
+            if collecting && render.collect()? {
+                if render.samples() > 0 {
+                    if filter && !filter_current(render, request)? {
+                        return Ok(());
+                    }
+                    let suffix = write_frame(render, outputs, look, filter, scale)?;
+                    outputs.partial(0., &format!("Viewport preview{suffix}"));
                     break;
                 }
-                RenderStatus::Error | RenderStatus::Idle => break,
-                _ => {}
+                collecting = false;
             }
             if reported.elapsed() >= Duration::from_millis(500) {
                 outputs.progress(f32::NAN, "Preparing viewport");
                 reported = Instant::now();
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(Duration::from_micros(300));
         }
         Ok(())
     }
 
-    fn follow(&mut self, request: &Request, outputs: &mut Outputs, draft: bool) -> Result<()> {
-        let look = Look::new(request.str("toneMap"), request.f32("exposure").into());
-        if request.live && outputs.can_show() {
-            self.preview(request, outputs, &look)?;
-        }
+    fn follow(
+        &self,
+        request: &Request,
+        outputs: &mut Outputs,
+        draft: bool,
+        look: &Look,
+        filter_first: bool,
+    ) -> Result<()> {
         let total = self.render.settings()?.max_samples;
+        let denoise = request.bool("denoise");
+        let filter_progress = denoise && request.bool("denoiseProgress");
         let prefix = if draft { "Draft · " } else { "" };
         let mut next = Instant::now();
         let mut reported = Instant::now();
         let mut shown = 0;
+        let mut converging = false;
         while !request.cancelled() {
+            // refine immediately queues the next batch, and read_pixels
+            // drains it. Collect a due picture before submitting more work.
+            if converging
+                && Instant::now() >= next
+                && outputs.can_show()
+                && self.render.collect()?
+            {
+                let samples = self.render.samples();
+                if samples > shown && samples < total {
+                    let filter = filter_progress || (filter_first && shown == 0);
+                    if filter && !filter_current(&self.render, request)? {
+                        return Ok(());
+                    }
+                    let suffix = write_frame(&self.render, outputs, look, filter, 1)?;
+                    outputs.partial(
+                        samples as f32 / total as f32,
+                        &format!("{prefix}{samples} / {total} samples{suffix}"),
+                    );
+                    shown = samples;
+                    reported = Instant::now();
+                    next = reported + Duration::from_millis(100);
+                }
+            }
             let state = self.render.refine()?;
+            converging = state == RenderStatus::Converging;
             let samples = self.render.samples();
             let progress = samples as f32 / total as f32;
             let status = match state {
@@ -221,39 +305,14 @@ impl Session {
                         samples == total,
                         "Finished after {samples} of {total} samples"
                     );
-                    let (kind, suffix) = if request.bool("denoise") {
-                        // PixelKind::Denoised can fall back to raw HDR. Require
-                        // confirmation that OIDN filtered the final accumulation.
-                        let report = self
-                            .render
-                            .denoise_report()
-                            .context("Missing OIDN result")?;
-                        if let Some(error) = report.error {
-                            bail!("OIDN: {error}");
-                        }
-                        ensure!(report.samples == total, "Stale OIDN result");
-                        (PixelKind::Denoised, " · OIDN")
-                    } else {
-                        (PixelKind::Hdr, "")
-                    };
                     if outputs.wait_writable() && !request.cancelled() {
-                        write(&self.render, outputs, &look, kind, 1)?;
+                        let suffix = write_frame(&self.render, outputs, look, denoise, 1)?;
                         outputs.status = Some(format!("{prefix}{total} / {total} samples{suffix}"));
                     }
                     return Ok(());
                 }
             };
-            if state == RenderStatus::Converging
-                && samples > shown
-                && Instant::now() >= next
-                && outputs.can_show()
-            {
-                write(&self.render, outputs, &look, PixelKind::Hdr, 1)?;
-                outputs.partial(progress, &status);
-                shown = samples;
-                reported = Instant::now();
-                next = reported + Duration::from_millis(100);
-            } else if reported.elapsed() >= Duration::from_millis(500) {
+            if reported.elapsed() >= Duration::from_millis(500) {
                 outputs.progress(progress, &status);
                 reported = Instant::now();
             }
@@ -263,14 +322,40 @@ impl Session {
     }
 }
 
+// Pause sampling only for frames m00d is ready to display. A filter after
+// every GPU batch would spend time denoising images nobody sees.
+fn filter_current(render: &Render, request: &Request) -> Result<bool> {
+    while !request.cancelled() {
+        if render.denoise_current()? {
+            return Ok(true);
+        }
+        if let Some(error) = render.denoise_report().and_then(|r| r.error) {
+            bail!("OIDN: {error}");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(false)
+}
+
 // Only live previews are enlarged. All other frames are copied at native resolution.
-fn write(
+fn write_frame(
     render: &Render,
     outputs: &mut Outputs,
     look: &Look,
-    kind: PixelKind,
+    filtered: bool,
     scale: u32,
-) -> Result<()> {
+) -> Result<&'static str> {
+    let (kind, suffix) = if filtered {
+        // PixelKind::Denoised can fall back to raw HDR. Check every frame.
+        let report = render.denoise_report().context("Missing OIDN result")?;
+        if let Some(error) = report.error {
+            bail!("OIDN: {error}");
+        }
+        ensure!(report.samples == render.samples(), "Stale OIDN result");
+        (PixelKind::Denoised, " · OIDN")
+    } else {
+        (PixelKind::Hdr, "")
+    };
     let image = render.read_pixels(kind)?;
     let out = outputs.images.first_mut().context("Output is in use")?;
     ensure!(
@@ -281,12 +366,12 @@ fn write(
     );
     let scale = scale as usize;
     let stride = image.width as usize * 4;
+    let row_len = out.width as usize * 4;
     out.pixels
-        .par_chunks_exact_mut(out.width as usize * 4)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let start = (y / scale) * stride;
-            let input = &image.data[start..start + stride];
+        .par_chunks_mut(row_len * scale)
+        .zip(image.data.par_chunks_exact(stride))
+        .for_each(|(rows, input)| {
+            let (row, repeats) = rows.split_at_mut(row_len);
             for (src, block) in input
                 .as_chunks::<4>()
                 .0
@@ -298,6 +383,9 @@ fn write(
                     pixel.copy_from_slice(&[r, g, b, 1.]);
                 }
             }
+            for repeat in repeats.chunks_exact_mut(row_len) {
+                repeat.copy_from_slice(row);
+            }
         });
-    Ok(())
+    Ok(suffix)
 }

@@ -1,0 +1,46 @@
+diff --git a/native/src/scene-core.ts b/native/src/scene-core.ts
+index b26cf42..292c18f 100644
+--- a/native/src/scene-core.ts
++++ b/native/src/scene-core.ts
+@@ -148,7 +148,12 @@ function nativeMaterialConstants(materials:MaterialState[],table:MaterialData,ge
+   }
+   return constants;
+ }
++// The host may rebind the last published panorama instead of uploading it
++// again. Its exact sampling power belongs to that scene, even across remeshes.
++const previousEnvironmentPower = new Map<number, number>();
+ export function seedMaterialGraphFallbacks(previous:number,token:number):Uint8Array {
++  const prior = retainedScenes.get(previous);
++  if (prior) previousEnvironmentPower.set(token, prior.environmentPower);
+   const state=retainedScenes.get(previous);if(state)seedGraphFallbacks(token,state.ordered);
+   return new Uint8Array(new Uint32Array([1,0,0,0]).buffer);
+ }
+@@ -317,6 +322,7 @@ export function discardSceneUpdates(token: number): void {
+   pendingGeometry.delete(token); transformStages.delete(token); geometryStages.delete(token);
+ }
+ export function releaseSceneParameters(token: number): Uint8Array {
++  previousEnvironmentPower.delete(token);
+   releaseGraphFallbacks(token);releaseCompactKernel(token); aovCaches.delete(token); releaseNativeScene(token); releaseGeometryKernelHints(token); sceneConfigurations.delete(token); retainedScenes.delete(token); pendingLighting.delete(token); pendingTransforms.delete(token); pendingGeometryAppends.delete(token); pendingGeometry.delete(token); pendingBuilds.delete(token); transformStages.delete(token); geometryStages.delete(token);
+   return new Uint8Array(16);
+ }
+@@ -701,7 +707,10 @@ function composeScene(input: DecodedScene, prepared: PreparedScene, tlas: Flatte
+   constants.LIGHT_CAPABILITIES = ALL_LIGHT_SHADER_CAPABILITIES;
+   updateSceneShaderCapabilities(constants);
+   constants.SCENE_CAPABILITIES = retainedShaderCapabilities(constants).SCENE_CAPABILITIES;
+-  const lighting = prepareNativeLightSampling(lights, table, emissive, estimateEnvironmentPower(environment));
++  // Private scene flag 8 is set only for the worker's resident HDRI path.
++  const environmentPower = (qualityFlags & 8) ? previousEnvironmentPower.get(token) : estimateEnvironmentPower(environment);
++  if (environmentPower === undefined) throw new Error('No published environment to reuse');
++  const lighting = prepareNativeLightSampling(lights, table, emissive, environmentPower);
+   const {lightData, lightWidth, lightHeight, lightUniform} = lighting;
+   const rt = makeRayTraceUniform();
+   writeEnvironmentSettings(rt, environmentSettings);
+@@ -814,7 +823,7 @@ function composeScene(input: DecodedScene, prepared: PreparedScene, tlas: Flatte
+   }
+   if (token) retainedScenes.set(token, {source: materials, ordered: prepared.materials, table, lights, emissive,
+     rt: rt.buffer, environmentWidth: environment?.width ?? 0, environmentHeight: environment?.height ?? 0,
+-    backgroundWidth: background?.width ?? 0, backgroundHeight: background?.height ?? 0, qualityFlags, environmentPower: estimateEnvironmentPower(environment),
++    backgroundWidth: background?.width ?? 0, backgroundHeight: background?.height ?? 0, qualityFlags, environmentPower,
+     textureIds: input.textureIds, nativeLayout, hardware, prepared, instances: prepared.instances, tlas, emissiveCache, meshes, bindings: prepared.instanceBindings, blases, geometries, tlasStack: Number(constants.TLAS_STACK_SIZE), blasStack: Number(constants.BLAS_STACK_SIZE),
+     shader: sceneShader, bvhCapacityBytes, attributeCapacityBytes: attributeCapacityWords * WORD_BYTES, instanceCapacity});
+   preparationMark('packet.begin');

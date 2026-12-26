@@ -20,7 +20,7 @@ title = "Render MuTracer (External)"
 category = "generators"
 description = "Renders a 3D scene's mesh with the MuTracer path tracer, in a worker of its own"
 icon = "icons/render.svg"
-size = [280, 368]
+size = [280, 416]
 inputs  = [{ name = "scene", type = "scene", detail = "detail", max_side = 2048 }]
 outputs = [
   { name = "image", type = "image", size = ["canvasWidth", "canvasHeight"], partial = true },
@@ -34,6 +34,8 @@ params = [
   { key = "bounces", kind = "number", default = 8, min = 1, max = 20, step = 1, int = true, label = "Bounces" },
   { key = "detail", kind = "combo", default = "Medium", values = ["Draft", "Medium", "Fine", "Ultra"], label = "Mesh" },
   { key = "denoise", kind = "toggle", default = true, label = "Denoise (OIDN)" },
+  { key = "denoisePreview", kind = "toggle", default = false, label = "Denoise Preview" },
+  { key = "denoiseProgress", kind = "toggle", default = false, label = "Denoise Progress" },
   { key = "skySection", kind = "section", label = "Sky" },
   { key = "backgroundColor", kind = "color", default = "#cbced4", label = "Sky Color" },
   { key = "lookSection", kind = "section", label = "Look" },

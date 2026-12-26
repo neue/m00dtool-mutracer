@@ -1,0 +1,66 @@
+diff --git a/native/src/scene-core.ts b/native/src/scene-core.ts
+index b26cf42..5d9c850 100644
+--- a/native/src/scene-core.ts
++++ b/native/src/scene-core.ts
+@@ -601,6 +601,11 @@ function packAtlas(table: MaterialData): Uint8Array {
+   }
+   return atlasBytes;
+ }
++// Byte 12 is the alignment gap between sampleCount and scaleOffset in
++// RayTraceUniform. Store the material plane offset in words per scene so
++// remeshing leaves both the AOT shader signature and the WGSL unchanged.
++function materialIndexOffset(rt: ArrayBuffer) { return new Int32Array(rt, 12, 1); }
++
+ // Keep layout decisions and encoding identical to the Web backend. The material
+ // plane is addressed by traversal record, independently of vertex regions.
+ function nativeAttributeLayout(prepared: PreparedScene, tlas: FlattendBVH, hardware?: HardwareScene) {
+@@ -608,7 +613,6 @@ function nativeAttributeLayout(prepared: PreparedScene, tlas: FlattendBVH, hardw
+   const vertexWords = prepared.geometries.reduce((n, g) => n + g.vertexCount, 0) * layout.stride;
+   const records = hardware ? prepared.geometries.reduce((n, g) => n + g.indexArray.length, 0) / 3 :
+     (tlas.buffer.byteLength + prepared.blases.reduce((n, b) => n + b.bvh.buffer.byteLength, 0)) / 16;
+-  layout.constants.MATERIALINDEX_OFF = vertexWords;
+   return {layout, vertexWords, wordCount: vertexWords + (layout.constants.HAS_TRIANGLE_MATERIAL ? records : 0)};
+ }
+ function packNativeAttributes(prepared: PreparedScene, tlas: FlattendBVH, hardware?: HardwareScene, output?: Uint32Array, nativeGeometries?: Set<Geometry>) {
+@@ -706,6 +710,7 @@ function composeScene(input: DecodedScene, prepared: PreparedScene, tlas: Flatte
+   const rt = makeRayTraceUniform();
+   writeEnvironmentSettings(rt, environmentSettings);
+   writeGroundedSettings(rt, grounded);
++  materialIndexOffset(rt.buffer)[0] = attributeVertexWords;
+   rt.views.lightsCount[0] = lights.length;
+   if (!background && !(qualityFlags & 4)) rt.views.backgroundColor.set(backgroundColor);
+   rt.views.backgroundFlags[0] = (qualityFlags & 4 ? 0 : 1) | (background ? 2 : 0) | (grounded[0] > 0 ? 4 : 0); rt.views.blasOffset[0] = tlas.buffer.byteLength / 16;
+@@ -1559,7 +1564,7 @@ function prepareGeometryUpdate(bytes: Uint8Array, token: number, native: boolean
+         const plane = new Uint32Array(blases[i].bvh.buffer.byteLength / 16);
+         packTriangleMaterials(source, region.materialIndices, blases[i].bvh.buffer, plane, 0);
+         add(RESOURCE.ATTRIBUTES, new Uint8Array(plane.buffer),
+-          (Number(state.shader.constants.MATERIALINDEX_OFF) + record) * WORD_BYTES, KIND.BUFFER);
++          (materialIndexOffset(state.rt)[0] + record) * WORD_BYTES, KIND.BUFFER);
+       }
+       record += blases[i].bvh.buffer.byteLength / 16;
+     }
+diff --git a/src/renderer/wgsl/chunks/rayTraceCore.wgsl.ts b/src/renderer/wgsl/chunks/rayTraceCore.wgsl.ts
+index 5a76462..4c937ad 100644
+--- a/src/renderer/wgsl/chunks/rayTraceCore.wgsl.ts
++++ b/src/renderer/wgsl/chunks/rayTraceCore.wgsl.ts
+@@ -279,6 +279,7 @@ struct CameraUniform {
+ struct RayTraceUniform {
+   outputSize: vec2f,
+   sampleCount: f32,
++  materialIndexOffset: i32,
+   scaleOffset: vec4f,
+   lightsCount: i32,
+   transmissiveOutputAlphaMin: f32,
+diff --git a/src/renderer/wgsl/chunks/vertexAttributes.wgsl.ts b/src/renderer/wgsl/chunks/vertexAttributes.wgsl.ts
+index a6311a0..766fdf9 100644
+--- a/src/renderer/wgsl/chunks/vertexAttributes.wgsl.ts
++++ b/src/renderer/wgsl/chunks/vertexAttributes.wgsl.ts
+@@ -51,7 +51,7 @@ fn vertexTangent(i:i32)->vec4f {
+ }
+ fn triangleMaterial(fallback:i32,record:i32)->i32 {
+   if(!HAS_TRIANGLE_MATERIAL) {return fallback;}
+-  let material=attrBuffers[MATERIALINDEX_OFF+record];
++  let material=attrBuffers[rtUniform.materialIndexOffset+record];
+   if(material==0u) {return fallback;}
+   return i32(material-1u);
+ }
