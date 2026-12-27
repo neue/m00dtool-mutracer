@@ -1,6 +1,6 @@
 # m00dtool-mutracer
 
-**Render MuTracer (External)** is a m00d API 1 generator. It runs [MuTracer](https://github.com/pissang/mutracer) in a native Rust worker with its own wgpu device. MuTracer’s built-in **oidn-webgpu** denoiser uses the same GPU and the bundled HDR, albedo and normal model.
+**Render MuTracer** is a m00d API 1 generator. It runs [MuTracer](https://github.com/pissang/mutracer) in a native Rust worker with its own wgpu device. MuTracer’s built-in **oidn-webgpu** denoiser uses the same GPU and the bundled HDR, albedo and normal model.
 
 ![The example scene at 16 samples with OIDN](tests/render-mutracer.png)
 

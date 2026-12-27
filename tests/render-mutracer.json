@@ -175,7 +175,7 @@
   {
    "id": 2,
    "type": "ext/m00dtool-mutracer/render",
-   "title": "Render MuTracer (External)",
+   "title": "Render MuTracer",
    "pos": [
     460,
     0

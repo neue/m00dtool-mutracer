@@ -16,7 +16,7 @@ max_ms = 86400000
 [[node]]
 id = "render"
 kind = "process"
-title = "Render MuTracer (External)"
+title = "Render MuTracer"
 category = "generators"
 description = "Renders a 3D scene's mesh with the MuTracer path tracer, in a worker of its own"
 icon = "icons/render.svg"
