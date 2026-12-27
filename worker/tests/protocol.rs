@@ -200,6 +200,58 @@ fn renders_progressively_and_filters_the_last_sample() {
 }
 
 #[test]
+fn hdr_bypasses_the_saved_curve_on_live_and_denoised_frames() {
+    let mut worker = start();
+    let shot = Shot::new((384, 256), 32);
+    let mut request = shot.request(1, 16, true);
+    request["params"]["toneMap"] = json!("Neutral");
+    request["params"]["hdrOutput"] = json!(true);
+    request["params"]["exposure"] = json!(1.);
+    request["params"]["denoise"] = json!(true);
+    // A 0.1 sky at 20x intensity, then one stop of exposure, gives 4.
+    request["scene"]["environment"]["strength"] = json!(20.);
+    worker.send(&request);
+    let mut preview = false;
+    let mut progress = false;
+    loop {
+        let line = worker.next();
+        if line["partial"] == true {
+            let sky = shot.pixel(&shot.output.floats(), 0.02, 0.02);
+            assert!((sky[0] - 4.).abs() < 0.01, "{line} {sky:?}");
+            if line["status"] == "Viewport preview" {
+                preview = true;
+            } else {
+                progress = true;
+            }
+            worker.send(&json!({"taken":1}));
+        } else if line.get("ok").is_some() {
+            assert_eq!(line["status"], "16 / 16 samples · OIDN", "{line}");
+            break;
+        }
+    }
+    assert!(preview && progress);
+    let hdr = shot.output.floats();
+    assert!(shot.pixel(&hdr, 0.02, 0.02)[0] > 3.);
+
+    request["id"] = json!(2);
+    request["params"]["hdrOutput"] = json!(false);
+    worker.send(&request);
+    assert_eq!(worker.reply(2)["ok"], true);
+    assert!(shot.output.floats().iter().all(|v| (0.0..=1.0).contains(v)));
+
+    // Existing graphs with Tone Map set to None keep the same output.
+    request["id"] = json!(3);
+    request["params"]
+        .as_object_mut()
+        .unwrap()
+        .remove("hdrOutput");
+    request["params"]["toneMap"] = json!("None");
+    worker.send(&request);
+    assert_eq!(worker.reply(3)["ok"], true);
+    assert!(hdr == shot.output.floats());
+}
+
+#[test]
 fn cancel_then_change_to_a_parallel_camera() {
     let mut worker = start();
     let shot = Shot::new((515, 515), 32);

@@ -20,7 +20,7 @@ title = "Render MuTracer"
 category = "generators"
 description = "Renders a 3D scene's mesh with the MuTracer path tracer, in a worker of its own"
 icon = "icons/render.svg"
-size = [280, 416]
+size = [280, 440]
 inputs  = [{ name = "scene", type = "scene", detail = "detail", max_side = 2048 }]
 outputs = [
   { name = "image", type = "image", size = ["canvasWidth", "canvasHeight"], partial = true },
@@ -39,6 +39,7 @@ params = [
   { key = "skySection", kind = "section", label = "Sky" },
   { key = "backgroundColor", kind = "color", default = "#cbced4", label = "Sky Color" },
   { key = "lookSection", kind = "section", label = "Look" },
-  { key = "toneMap", kind = "combo", default = "Neutral", values = ["None", "Neutral", "AgX", "ACES"], label = "Tone Map" },
+  { key = "hdrOutput", kind = "toggle", default = false, label = "HDR Output" },
+  { key = "toneMap", kind = "combo", default = "Neutral", values = ["None", "Neutral", "AgX", "ACES"], label = "Tone Map", visible_when = { hdrOutput = false } },
   { key = "exposure", kind = "slider", default = 0.0, min = -8.0, max = 8.0, label = "Exposure" },
 ]

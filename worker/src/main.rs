@@ -159,7 +159,13 @@ impl Session {
         let new_view = changed || self.camera != Some(camera) || previous.size != settings.size;
         self.engine.set_camera(Some(camera))?;
         self.camera = Some(camera);
-        let look = Look::new(request.str("toneMap"), request.f32("exposure").into());
+        // HDR is a display choice. Keep the accumulation and the saved curve.
+        let curve = if request.bool("hdrOutput") {
+            "None"
+        } else {
+            request.str("toneMap")
+        };
+        let look = Look::new(curve, request.f32("exposure").into());
         // Detaching OIDN discards its full-size GPU filter. Keep it attached
         // and collect raw previews before automatic filtering can start.
         let oidn = request.bool("denoise").then(|| DenoiserOptions {

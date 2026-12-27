@@ -40,7 +40,14 @@ m00d render tests/render-mutracer.json --packs-dir .. -n MuTracer -o example.png
 | Denoise Preview | Off by default. Filters the first live picture during camera or object motion. This adds latency to each move. |
 | Denoise Progress | Off by default. Filters each full-size intermediate picture shown while samples accumulate. Sampling pauses during filtering. |
 | Sky Color | Lights the scene and fills the background when the modeller has no HDRI. Environment strength applies to both. |
-| Tone Map and Exposure | None, Neutral, AgX or ACES and ±8 stops. Choose None for unbounded linear HDR. |
+| HDR Output | Off by default. Under **Look**, enable it to preserve scene-linear highlights above 1.0 in previews, progressive updates and final images, including OIDN output. Turning it off restores the saved tone map. |
+| Tone Map and Exposure | Neutral (default), AgX, ACES or None. HDR Output hides and bypasses Tone Map. None also gives linear HDR for existing graphs. Exposure applies in both modes, from −8 to +8 stops. |
+
+For compositing, enable **Look → HDR Output** and leave **Exposure** at 0. Export as OpenEXR to retain floating-point values. The modeller’s 8-bit artboard can still clip highlights. To export the example graph in HDR, run
+
+```sh
+m00d render tests/render-mutracer.json --packs-dir .. -n MuTracer --set 2.hdrOutput=true -o example.exr
+```
 
 ## Rendering details
 
