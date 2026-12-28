@@ -134,7 +134,7 @@ fn camera(turn: f64) -> Value {
     json!({
         "position": [-400.0 * sin, 0, -400.0 * cos], "right": [cos, 0, -sin], "up": [0, 1, 0],
         "forward": [sin, 0, cos], "target": [0, 0, 0], "distance": 400.0, "half_width": 0.36,
-        "parallel": false,
+        "parallel": false, "lens_radius": 0.0,
     })
 }
 
@@ -289,6 +289,30 @@ fn cancel_then_change_to_a_parallel_camera() {
         center > 0.3 && (outside - 0.1).abs() < 0.002,
         "{center} {outside}"
     );
+}
+
+#[test]
+fn a_lens_blurs_what_is_off_its_focus() {
+    let mut worker = start();
+    let shot = Shot::new((160, 120), 48);
+    // Just right of the ball's outline, on the side the light is from.
+    let mut beside = |id: u64, radius: f64, distance: f64| {
+        let mut request = shot.request(id, 64, false);
+        request["scene"]["camera"]["lens_radius"] = json!(radius);
+        request["scene"]["camera"]["distance"] = json!(distance);
+        worker.send(&request);
+        let reply = worker.reply(id);
+        assert_eq!(reply["ok"], true, "{reply}");
+        shot.pixel(&shot.output.floats(), 0.93, 0.5)[0]
+    };
+    let pinhole = beside(1, 0.0, 400.0);
+    assert!((pinhole - 0.1).abs() < 0.002, "{pinhole}");
+    // Focused on the ball the lens leaves its outline where it was.
+    let sharp = beside(2, 15.0, 400.0);
+    assert!((sharp - 0.1).abs() < 0.01, "{sharp}");
+    // Focused well in front of it, the ball is spread over the sky beside it.
+    let soft = beside(3, 15.0, 50.0);
+    assert!(soft > 0.15, "{soft}");
 }
 
 #[test]

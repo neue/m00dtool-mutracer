@@ -60,8 +60,23 @@ impl Space {
                 origin.extend(1.),
             )
             .to_cols_array(),
+            f_stop: self.f_stop(c, half * aspect),
+            focus_distance: c.distance as f32 * self.scale,
             ..Default::default()
         }
+    }
+
+    /// The f-stop that opens MuTracer's lens as wide as the scene's camera has its own, or 0,
+    /// which is no lens, for a pinhole and for a parallel view. MuTracer has no width for its
+    /// lens: it makes one of the f-stop and a focal length, which it has from the angle seen
+    /// (`tan` of half of it, up and down) on its sensor, 24 mm high, a unit being a metre.
+    fn f_stop(self, c: &host::Camera, tan: f32) -> f32 {
+        let radius = c.lens_radius as f32 * self.scale;
+        if c.parallel || radius <= 0. {
+            return 0.;
+        }
+        let focal = 0.5 * Camera::default().sensor_height / tan;
+        focal / (2. * radius) / 1000.
     }
 
     fn material(self, m: &host::Material) -> Result<OpenPbrMaterial> {
@@ -257,4 +272,42 @@ fn environment(
         background_rotation: rotation,
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRONT: host::Camera = host::Camera {
+        position: [0., 0., -900.],
+        right: [1., 0., 0.],
+        up: [0., 1., 0.],
+        forward: [0., 0., 1.],
+        target: [0.; 3],
+        distance: 900.,
+        half_width: 0.5,
+        parallel: false,
+        lens_radius: 0.,
+    };
+
+    /// MuTracer's lens, by its own sum (`cameraApertureRadius`): how wide it is open, in units.
+    fn radius(camera: &Camera) -> f32 {
+        let focal = 0.5 * camera.sensor_height * camera.zoom / (camera.fov.to_radians() / 2.).tan();
+        focal / (2. * camera.f_stop) / 1000. / camera.meters_per_unit
+    }
+
+    #[test]
+    fn the_lens_is_the_scenes() {
+        let space = Space { center: [0.; 3], scale: 0.01 };
+        // A pinhole has none, and neither has a parallel view.
+        assert_eq!(space.camera(&FRONT, 200, 100).f_stop, 0.);
+        let open = host::Camera { lens_radius: 12.5, ..FRONT };
+        assert_eq!(space.camera(&host::Camera { parallel: true, ..open }, 200, 100).f_stop, 0.);
+        // One that is open is as wide, as many times smaller, and sharp as far ahead.
+        for size in [(200, 100), (100, 200)] {
+            let seen = space.camera(&open, size.0, size.1);
+            assert!((radius(&seen) - 0.125).abs() < 1e-6, "{}", radius(&seen));
+            assert_eq!(seen.focus_distance, 9.);
+        }
+    }
 }

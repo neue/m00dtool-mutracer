@@ -33,6 +33,7 @@ m00d render tests/render-mutracer.json --packs-dir .. -n MuTracer -o example.png
 | Setting | Behaviour |
 | --- | --- |
 | Width and height | Zero uses the scene dimensions. Set one side to preserve aspect ratio. |
+| Camera | Editor uses the modeller’s view. A camera of the scene renders that camera’s view, with its depth of field when that is on. |
 | Samples | 1–16,384 per pixel, default 64. Progress and partial frames appear during sampling. |
 | Bounces | 1–20 scattering events, default 8. Glass and deep reflections can benefit from more. |
 | Mesh | Draft, Medium, Fine or Ultra controls m00d’s SDF meshing. |
